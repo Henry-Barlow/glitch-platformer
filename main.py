@@ -10,18 +10,26 @@ pygame.display.set_caption("Glitch Platformer")
 clock = pygame.time.Clock()
 
 # Player
-player = pygame.Rect(100, 400, 40, 60)  # x, y, width, height
-pos_y = float(player.y)  # exact vertical position (Rects can only hold whole numbers)
-vel_y = 0.0              # vertical speed in pixels per frame
+player = pygame.Rect(40, 300, 40, 60)  # x, y, width, height
+pos_y = float(player.y)
+vel_y = 0.0
 on_ground = False
 
-# Tuning numbers (change these to adjust how the game feels)
+# Tuning numbers
 SPEED = 5
 GRAVITY = 0.6
 JUMP_STRENGTH = -13
 
-# Floor
-floor = pygame.Rect(0, HEIGHT - 60, WIDTH, 60)
+# Level: every solid thing is a rectangle (x, y, width, height)
+solids = [
+    pygame.Rect(0, HEIGHT - 60, WIDTH, 60),  # floor
+    pygame.Rect(120, 420, 40, 60),           # small block to bump into
+    pygame.Rect(250, 400, 160, 20),          # platform 1
+    pygame.Rect(480, 320, 160, 20),          # platform 2
+    pygame.Rect(720, 240, 160, 20),          # platform 3
+    pygame.Rect(-20, 0, 20, HEIGHT),         # invisible left wall
+    pygame.Rect(WIDTH, 0, 20, HEIGHT),       # invisible right wall
+]
 
 running = True
 while running:
@@ -36,28 +44,43 @@ while running:
                 vel_y = JUMP_STRENGTH
 
     # 2. Update the game
-    keys = pygame.key.get_pressed()
-    if keys[pygame.K_LEFT] or keys[pygame.K_a]:
-        player.x -= SPEED
-    if keys[pygame.K_RIGHT] or keys[pygame.K_d]:
-        player.x += SPEED
 
-    vel_y += GRAVITY        # gravity speeds you up downward every frame
-    pos_y += vel_y          # speed moves you
+    # --- Horizontal movement, then fix any overlaps ---
+    keys = pygame.key.get_pressed()
+    dx = 0
+    if keys[pygame.K_LEFT] or keys[pygame.K_a]:
+        dx -= SPEED
+    if keys[pygame.K_RIGHT] or keys[pygame.K_d]:
+        dx += SPEED
+
+    player.x += dx
+    for solid in solids:
+        if player.colliderect(solid):
+            if dx > 0:
+                player.right = solid.left   # moving right: stop at its left side
+            elif dx < 0:
+                player.left = solid.right   # moving left: stop at its right side
+
+    # --- Vertical movement, then fix any overlaps ---
+    vel_y += GRAVITY
+    pos_y += vel_y
     player.y = round(pos_y)
 
-    # Landing on the floor
-    if player.bottom >= floor.top:
-        player.bottom = floor.top
-        pos_y = float(player.y)
-        vel_y = 0
-        on_ground = True
-    else:
-        on_ground = False
+    on_ground = False
+    for solid in solids:
+        if player.colliderect(solid):
+            if vel_y > 0:                    # falling: land on top
+                player.bottom = solid.top
+                on_ground = True
+            elif vel_y < 0:                  # rising: bonk head on the underside
+                player.top = solid.bottom
+            pos_y = float(player.y)
+            vel_y = 0
 
     # 3. Draw everything
     screen.fill((20, 20, 30))
-    pygame.draw.rect(screen, (70, 70, 90), floor)
+    for solid in solids:
+        pygame.draw.rect(screen, (70, 70, 90), solid)
     pygame.draw.rect(screen, (240, 240, 240), player)
     pygame.display.flip()
 
