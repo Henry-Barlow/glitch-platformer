@@ -3,37 +3,30 @@ import pygame
 pygame.init()
 
 WIDTH, HEIGHT = 960, 540
+WORLD_W = 2500  # the level is wider than the screen; the camera scrolls
 FPS = 60
 
 screen = pygame.display.set_mode((WIDTH, HEIGHT))
 pygame.display.set_caption("Glitch Platformer")
 clock = pygame.time.Clock()
+font = pygame.font.SysFont(None, 36)
 
 DEBUG = True  # True = shows outlines on glitch spots. Set False for the "real" game.
-
-# Player
-player = pygame.Rect(40, 300, 40, 60)  # x, y, width, height
-pos_x = float(player.x)  # exact positions (Rects only hold whole numbers)
-pos_y = float(player.y)
-vel_x = 0.0
-vel_y = 0.0
-on_ground = False
-facing = 1          # 1 = right, -1 = left
-coyote_timer = 0    # frames of "grace" left to jump after leaving a ledge
-glitch_timer = 0    # frames left on the glitch flicker effect
-dash_timer = 0      # frames left in the current dash
-dash_cooldown = 0   # frames until you can dash again
 
 # Tuning numbers (change these to adjust the feel)
 MAX_SPEED = 6
 ACCEL = 1.5          # speeding up on the ground (higher = snappier)
 FRICTION = 2.0       # slowing down on the ground (higher = stops faster)
+TURN_ACCEL = 4.0     # reversing direction on the ground
 AIR_ACCEL = 0.4      # steering in the air
 AIR_FRICTION = 0.1   # slowing down in the air (low = floaty drift)
-GRAVITY = 0.6
+GRAVITY = 0.6        # gravity while rising
+FALL_MULT = 1.4      # gravity is stronger while falling (heavier, less floaty)
+MAX_FALL = 14        # terminal velocity: the fastest you can fall
 JUMP_STRENGTH = -13
 JUMP_CUT = 3         # extra gravity when you let go of jump while rising
-COYOTE_FRAMES = 6    # 6 frames = 0.1 seconds
+COYOTE_FRAMES = 6    # jump still works this long after leaving a ledge
+JUMP_BUFFER = 6      # a jump pressed this early before landing still counts
 CLIP_WINDOW = 10     # corner clip works if you overlap a corner by this many pixels or less
 DASH_SPEED = 12
 DASH_FRAMES = 8      # a dash covers about 96 pixels
@@ -44,23 +37,46 @@ JUMP_KEYS = (pygame.K_SPACE, pygame.K_UP, pygame.K_w)
 CROUCH_KEYS = (pygame.K_DOWN, pygame.K_s)
 DASH_KEYS = (pygame.K_LSHIFT, pygame.K_RSHIFT, pygame.K_k)
 
-# Level: every solid thing is a rectangle (x, y, width, height)
-clip_wall = pygame.Rect(600, 360, 24, 120)   # corner clip through this
-phase_wall = pygame.Rect(780, 100, 24, 380)  # dash through its weak spot
+# ---------------- Level ----------------
+# Every solid thing is a rectangle (x, y, width, height). The floor's top edge is y=480.
+
+# Glitch 1: a slab hanging over the floor. The gap under it is 54 pixels, but you are
+# 60 tall, so it looks impossible. Crouch and walk in to corner clip through.
+# The normal route is up onto the little platform, then over the top.
+slab = pygame.Rect(920, 290, 160, 136)
+
+# Glitch 2: a tall wall with a weak spot. Dash into it from the platform at its base
+# to phase through. The normal route is a staircase of platforms up and over.
+phase_wall = pygame.Rect(1500, 170, 24, 310)
 
 solids = [
-    pygame.Rect(0, HEIGHT - 60, WIDTH, 60),  # floor
-    pygame.Rect(120, 420, 40, 60),           # small block
-    pygame.Rect(250, 400, 140, 20),          # platform 1
-    pygame.Rect(420, 320, 120, 20),          # platform 2
-    clip_wall,
+    pygame.Rect(0, HEIGHT - 60, WORLD_W, 60),  # floor
+
+    # Intro: a block to jump over and a platform to practice jump height
+    pygame.Rect(300, 420, 40, 60),
+    pygame.Rect(480, 390, 100, 20),
+
+    # Squeeze section
+    pygame.Rect(790, 390, 80, 20),             # step up to the slab's top
+    slab,
+
+    # Phase wall section (staircase = the slow way)
+    pygame.Rect(1400, 390, 80, 20),            # R1: also the dash launch pad
+    pygame.Rect(1300, 310, 80, 20),            # R2
+    pygame.Rect(1400, 230, 80, 20),            # R3
     phase_wall,
-    pygame.Rect(850, 380, 80, 20),           # platform 3 (behind the phase wall)
-    pygame.Rect(-20, 0, 20, HEIGHT),         # invisible left wall
-    pygame.Rect(WIDTH, 0, 20, HEIGHT),       # invisible right wall
+
+    # Run to the finish
+    pygame.Rect(1800, 420, 40, 60),
+    pygame.Rect(2000, 390, 40, 90),
+
+    pygame.Rect(-20, 0, 20, HEIGHT),           # invisible left wall
+    pygame.Rect(WORLD_W, 0, 20, HEIGHT),       # invisible right wall
 ]
-clip_blocks = [clip_wall]                    # solids that allow the corner clip
-phase_walls = [(phase_wall, 340, 400)]       # (wall, weak spot top, weak spot bottom)
+goal = pygame.Rect(2300, 380, 30, 100)
+
+clip_blocks = [slab]                           # solids that allow the corner clip
+phase_walls = [(phase_wall, 340, 400)]         # (wall, weak spot top, weak spot bottom)
 
 
 def phase_band(solid):
@@ -71,8 +87,34 @@ def phase_band(solid):
     return None
 
 
+def draw_text(text, x, y, color=(240, 240, 240)):
+    screen.blit(font.render(text, True, color), (x, y))
+
+
+best_frames = None  # best finish time so far, counted in frames
+restart = True      # the first pass through the loop sets up a fresh run
+
 running = True
 while running:
+    # 0. Start (or restart) a run
+    if restart:
+        player = pygame.Rect(40, 300, 40, 60)  # x, y, width, height
+        pos_x = float(player.x)  # exact positions (Rects only hold whole numbers)
+        pos_y = float(player.y)
+        vel_x = 0.0
+        vel_y = 0.0
+        on_ground = False
+        facing = 1          # 1 = right, -1 = left
+        coyote_timer = 0    # frames of "grace" left to jump after leaving a ledge
+        jump_buffer = 0     # frames a jump press is remembered
+        glitch_timer = 0    # frames left on the glitch flicker effect
+        dash_timer = 0      # frames left in the current dash
+        dash_cooldown = 0   # frames until you can dash again
+        run_frames = 0      # the speedrun timer, counted in frames
+        started = False
+        finished = False
+        restart = False
+
     # 1. Handle events
     for event in pygame.event.get():
         if event.type == pygame.QUIT:
@@ -80,13 +122,24 @@ while running:
         elif event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
                 running = False
-            elif event.key in JUMP_KEYS and coyote_timer > 0:
-                vel_y = JUMP_STRENGTH
-                coyote_timer = 0  # use up the grace period so you can't jump twice
-                dash_timer = 0    # jumping cancels a dash
-            elif event.key in DASH_KEYS and dash_cooldown == 0:
-                dash_timer = DASH_FRAMES
-                dash_cooldown = DASH_COOLDOWN
+            elif event.key == pygame.K_r:
+                restart = True
+            else:
+                started = True  # the timer starts on your first input
+                if event.key in JUMP_KEYS:
+                    jump_buffer = JUMP_BUFFER
+                elif event.key in DASH_KEYS and dash_cooldown == 0:
+                    dash_timer = DASH_FRAMES
+                    dash_cooldown = DASH_COOLDOWN
+
+    # Jump if a press is remembered and you have ground (or coyote time) under you
+    if jump_buffer > 0 and coyote_timer > 0:
+        vel_y = JUMP_STRENGTH
+        coyote_timer = 0  # use up the grace period so you can't jump twice
+        jump_buffer = 0
+        dash_timer = 0    # jumping cancels a dash
+    if jump_buffer > 0:
+        jump_buffer -= 1
 
     # 2. Update the game
     keys = pygame.key.get_pressed()
@@ -104,6 +157,7 @@ while running:
         move += 1
     if move != 0:
         facing = move
+        started = True
 
     if dashing:
         vel_x = facing * DASH_SPEED
@@ -112,6 +166,8 @@ while running:
         accel = ACCEL if on_ground else AIR_ACCEL
         friction = FRICTION if on_ground else AIR_FRICTION
         if move != 0:
+            if on_ground and vel_x * move < 0:
+                accel = TURN_ACCEL  # snap around when reversing on the ground
             vel_x += move * accel
             vel_x = max(-MAX_SPEED, min(MAX_SPEED, vel_x))
         elif vel_x > 0:
@@ -158,14 +214,16 @@ while running:
     if dashing and dash_timer == 0:
         vel_x = max(-MAX_SPEED, min(MAX_SPEED, vel_x))
 
-    # --- Vertical movement with variable jump height ---
+    # --- Vertical movement ---
     if dashing:
         vel_y = 0  # hover while dashing
     else:
         gravity = GRAVITY
         if vel_y < 0 and not jump_held:
-            gravity = GRAVITY * JUMP_CUT  # let go early = shorter jump
-        vel_y += gravity
+            gravity = GRAVITY * JUMP_CUT   # let go early = shorter jump
+        elif vel_y > 0:
+            gravity = GRAVITY * FALL_MULT  # falling is heavier than rising
+        vel_y = min(vel_y + gravity, MAX_FALL)
 
     pos_y += vel_y
     player.y = round(pos_y)
@@ -187,16 +245,28 @@ while running:
     else:
         coyote_timer = max(0, coyote_timer - 1)
 
-    # 3. Draw everything
+    # --- Goal and timer ---
+    if not finished and player.colliderect(goal):
+        finished = True
+        if best_frames is None or run_frames < best_frames:
+            best_frames = run_frames
+    if started and not finished:
+        run_frames += 1
+
+    # --- Camera: follow the player, but stay inside the level ---
+    camera_x = max(0, min(WORLD_W - WIDTH, player.centerx - WIDTH // 2))
+
+    # 3. Draw everything (everything in the world is shifted left by camera_x)
     screen.fill((20, 20, 30))
     for solid in solids:
-        pygame.draw.rect(screen, (70, 70, 90), solid)
+        pygame.draw.rect(screen, (70, 70, 90), solid.move(-camera_x, 0))
+    pygame.draw.rect(screen, (240, 200, 60), goal.move(-camera_x, 0))
     if DEBUG:
         for block in clip_blocks:
-            pygame.draw.rect(screen, (160, 60, 200), block, 2)
+            pygame.draw.rect(screen, (160, 60, 200), block.move(-camera_x, 0), 2)
         for wall, band_top, band_bottom in phase_walls:
             weak_spot = pygame.Rect(wall.x, band_top, wall.width, band_bottom - band_top)
-            pygame.draw.rect(screen, (60, 200, 200), weak_spot, 2)
+            pygame.draw.rect(screen, (60, 200, 200), weak_spot.move(-camera_x, 0), 2)
 
     if glitch_timer > 0:
         color = (255, 60, 220) if (glitch_timer // 2) % 2 else (60, 255, 240)
@@ -207,7 +277,14 @@ while running:
         color = (170, 200, 255)
     else:
         color = (240, 240, 240)
-    pygame.draw.rect(screen, color, player)
+    pygame.draw.rect(screen, color, player.move(-camera_x, 0))
+
+    # HUD
+    draw_text(f"{run_frames / FPS:.2f}", 20, 16)
+    if best_frames is not None:
+        draw_text(f"Best {best_frames / FPS:.2f}", 20, 48, (240, 200, 60))
+    if finished:
+        draw_text("FINISH!  Press R to run it again", 300, 240, (240, 200, 60))
     pygame.display.flip()
 
     # 4. Lock the game to 60 frames per second
