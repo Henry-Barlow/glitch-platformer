@@ -1,3 +1,5 @@
+import random
+
 import pygame
 
 pygame.init()
@@ -32,6 +34,12 @@ DASH_SPEED = 12
 DASH_FRAMES = 8      # a dash covers about 96 pixels
 DASH_COOLDOWN = 30   # half a second
 GLITCH_FRAMES = 15
+
+# Avatar look (drawing only: none of this changes how you collide with things)
+BODY_COLOR = (120, 210, 255)
+CROUCH_COLOR = (80, 160, 230)
+DASH_COLOR = (255, 220, 120)
+GLITCH_COLORS = ((255, 60, 220), (60, 255, 240))
 
 JUMP_KEYS = (pygame.K_SPACE, pygame.K_UP, pygame.K_w)
 CROUCH_KEYS = (pygame.K_DOWN, pygame.K_s)
@@ -91,8 +99,74 @@ def draw_text(text, x, y, color=(240, 240, 240)):
     screen.blit(font.render(text, True, color), (x, y))
 
 
+def draw_avatar(body, facing, vel_x, vel_y, on_ground, crouching, dashing,
+                glitch_timer, squash, tick):
+    """Draw the little glitch bot. `body` is the player's hitbox, already shifted for the camera."""
+    # 1. Squash and stretch: pick how wide and tall to draw the body this frame
+    sx, sy = 1.0, 1.0
+    if dashing:
+        sx, sy = 1.3, 0.8                      # stretched out flat
+    elif squash > 0:
+        sx, sy = 1 + squash * 0.8, 1 - squash  # squished from landing
+    elif not on_ground:
+        stretch = min(abs(vel_y) / MAX_FALL, 1) * 0.15
+        sx, sy = 1 - stretch * 0.6, 1 + stretch  # a little taller when moving fast vertically
+    elif crouching:
+        sx, sy = 1.15, 0.7                     # ducked
+
+    width = int(body.width * sx)
+    height = int(body.height * sy)
+    # Anchor to the feet so the avatar never sinks into the floor
+    rect = pygame.Rect(body.centerx - width // 2, body.bottom - height, width, height)
+
+    # 2. Body color for the current state
+    if dashing:
+        color = DASH_COLOR
+    elif crouching:
+        color = CROUCH_COLOR
+    else:
+        color = BODY_COLOR
+
+    # 3. Dash trail: a few darker copies behind you
+    if dashing:
+        for i in (3, 2, 1):
+            trail = rect.move(-facing * 14 * i, 0)
+            pygame.draw.rect(screen, (200 - i * 30, 170 - i * 25, 90), trail, border_radius=10)
+
+    # 4. The body: normally one rounded block, but sliced and shifted while glitching
+    if glitch_timer > 0:
+        slices = 6
+        slice_h = height / slices
+        for i in range(slices):
+            top = rect.y + round(i * slice_h)
+            bottom = rect.y + round((i + 1) * slice_h)
+            piece = pygame.Rect(rect.x + random.randint(-10, 10), top, width, bottom - top)
+            pygame.draw.rect(screen, GLITCH_COLORS[i % 2] if i % 3 else color, piece)
+    else:
+        pygame.draw.rect(screen, color, rect, border_radius=10)
+
+    # 5. Antenna that sways opposite to your movement
+    base = (rect.centerx, rect.y)
+    tip = (rect.centerx - int(vel_x * 1.5), rect.y - 14)
+    pygame.draw.line(screen, color, base, tip, 3)
+    pygame.draw.circle(screen, (255, 90, 120), tip, 4)
+
+    # 6. Eyes: they look where you're facing, and up or down with your vertical speed
+    eye_y = rect.y + int(height * 0.3)
+    look_y = max(-2, min(2, int(vel_y * 0.3)))
+    blinking = tick % 200 < 6
+    for side in (-1, 1):
+        eye_x = rect.centerx + side * int(width * 0.22) + facing * int(width * 0.06)
+        if blinking:
+            pygame.draw.line(screen, (20, 20, 30), (eye_x - 5, eye_y), (eye_x + 5, eye_y), 2)
+        else:
+            pygame.draw.circle(screen, (255, 255, 255), (eye_x, eye_y), 6)
+            pygame.draw.circle(screen, (20, 20, 30), (eye_x + facing * 2, eye_y + look_y), 3)
+
+
 best_frames = None  # best finish time so far, counted in frames
 restart = True      # the first pass through the loop sets up a fresh run
+tick = 0            # counts frames forever (used for blinking)
 
 running = True
 while running:
@@ -108,6 +182,8 @@ while running:
         coyote_timer = 0    # frames of "grace" left to jump after leaving a ledge
         jump_buffer = 0     # frames a jump press is remembered
         glitch_timer = 0    # frames left on the glitch flicker effect
+        squash = 0.0        # landing squish (drawing only)
+        was_on_ground = False
         dash_timer = 0      # frames left in the current dash
         dash_cooldown = 0   # frames until you can dash again
         run_frames = 0      # the speedrun timer, counted in frames
@@ -228,6 +304,8 @@ while running:
     pos_y += vel_y
     player.y = round(pos_y)
 
+    was_on_ground = on_ground
+    landing_speed = vel_y
     on_ground = False
     for solid in solids:
         if player.colliderect(solid):
@@ -238,6 +316,11 @@ while running:
                 player.top = solid.bottom
             pos_y = float(player.y)
             vel_y = 0
+
+    # --- Landing squash (drawing only): bigger squish for harder landings ---
+    if on_ground and not was_on_ground and landing_speed > 2:
+        squash = min(0.35, 0.1 + landing_speed / MAX_FALL * 0.25)
+    squash = max(0.0, squash - 0.04)
 
     # --- Coyote time: refill while grounded, tick down once airborne ---
     if on_ground:
@@ -268,16 +351,14 @@ while running:
             weak_spot = pygame.Rect(wall.x, band_top, wall.width, band_bottom - band_top)
             pygame.draw.rect(screen, (60, 200, 200), weak_spot.move(-camera_x, 0), 2)
 
+    body = player.move(-camera_x, 0)
+    draw_avatar(body, facing, vel_x, vel_y, on_ground, crouching, dashing,
+                glitch_timer, squash, tick)
     if glitch_timer > 0:
-        color = (255, 60, 220) if (glitch_timer // 2) % 2 else (60, 255, 240)
         glitch_timer -= 1
-    elif dashing:
-        color = (255, 220, 120)
-    elif crouching:
-        color = (170, 200, 255)
-    else:
-        color = (240, 240, 240)
-    pygame.draw.rect(screen, color, player.move(-camera_x, 0))
+    if DEBUG:
+        pygame.draw.rect(screen, (255, 255, 255), body, 1)  # the real hitbox
+    tick += 1
 
     # HUD
     draw_text(f"{run_frames / FPS:.2f}", 20, 16)
